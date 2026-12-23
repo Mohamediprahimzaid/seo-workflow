@@ -14,9 +14,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import gzip
+import ipaddress
 import json
 import re
+import socket
 import ssl
 import sys
 import urllib.error
@@ -29,6 +30,42 @@ from pathlib import Path
 from typing import Any
 
 USER_AGENT = "Mozilla/5.0 (compatible; SEOWorkflowInspector/1.0; +https://developers.google.com/search/docs)"
+
+# Safety limits. This script is published publicly, so it must not be usable to
+# reach internal networks or read local files, and must not be able to exhaust
+# memory with a large or compressed response.
+MAX_BODY_BYTES = 5 * 1024 * 1024
+ALLOWED_SCHEMES = {"http", "https"}
+
+
+def assert_public_http_url(url: str) -> None:
+    """Reject anything that is not a public http/https URL.
+
+    Called on every hop, so a redirect cannot walk the crawler into a private
+    address, a link-local address, or a local file. Raises ValueError with a
+    short reason.
+    """
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise ValueError(f"blocked scheme: {scheme or 'none'}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("no host in URL")
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("invalid port") from exc
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"cannot resolve host: {host}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_multicast or not ip.is_global:
+            raise ValueError(f"non-public address: {ip}")
+
+
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 LATIN_RE = re.compile(r"[A-Za-z]")
 
@@ -247,22 +284,25 @@ class SEOHTMLParser(HTMLParser):
         return " ".join(self._visible_text_parts)
 
 
-def decompress_body(raw_bytes: bytes, encoding: str) -> bytes:
+def decompress_body(
+    raw_bytes: bytes, encoding: str, limit: int = MAX_BODY_BYTES
+) -> bytes:
+    """Decompress with an output cap, so a compressed response cannot expand
+    without bound (a gzip bomb)."""
     enc = (encoding or "").lower().strip()
     if enc == "gzip":
         try:
-            return gzip.decompress(raw_bytes)
-        except OSError:
-            return raw_bytes
-    if enc == "deflate":
-        try:
-            return zlib.decompress(raw_bytes)
+            return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw_bytes, limit)
         except zlib.error:
+            return raw_bytes[:limit]
+    if enc == "deflate":
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
             try:
-                return zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+                return zlib.decompressobj(wbits).decompress(raw_bytes, limit)
             except zlib.error:
-                return raw_bytes
-    return raw_bytes
+                continue
+        return raw_bytes[:limit]
+    return raw_bytes[:limit]
 
 
 def decode_html(raw_bytes: bytes, content_type: str) -> str:
@@ -285,13 +325,39 @@ def decode_html(raw_bytes: bytes, content_type: str) -> str:
     return raw_bytes.decode("utf-8", errors="replace")
 
 
+def build_opener(ssl_context: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    """An opener with only HTTP and HTTPS handlers.
+
+    urllib's default opener also registers FileHandler and FTPHandler, which
+    would let a file:// or ftp:// URL, given directly or reached through a
+    redirect, be read and echoed into the report.
+    """
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.ProxyHandler())
+    opener.add_handler(urllib.request.UnknownHandler())
+    opener.add_handler(urllib.request.HTTPHandler())
+    opener.add_handler(urllib.request.HTTPSHandler(context=ssl_context))
+    opener.add_handler(NoRedirectHandler())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
+
+
 def fetch_single_hop(
     url: str, timeout: float, ssl_context: ssl.SSLContext
 ) -> dict[str, Any]:
-    opener = urllib.request.build_opener(
-        NoRedirectHandler(),
-        urllib.request.HTTPSHandler(context=ssl_context),
-    )
+    try:
+        assert_public_http_url(url)
+    except ValueError as exc:
+        return {
+            "url": url,
+            "status": None,
+            "headers": {},
+            "body": b"",
+            "body_truncated": False,
+            "error": f"blocked: {exc}",
+        }
+    opener = build_opener(ssl_context)
     req = urllib.request.Request(
         url,
         headers={
@@ -304,19 +370,29 @@ def fetch_single_hop(
     try:
         with opener.open(req, timeout=timeout) as resp:
             headers = {k.lower(): v for k, v in resp.headers.items()}
-            raw = decompress_body(resp.read(), headers.get("content-encoding", ""))
+            chunk = resp.read(MAX_BODY_BYTES + 1)
+            truncated = len(chunk) > MAX_BODY_BYTES
+            raw = decompress_body(
+                chunk[:MAX_BODY_BYTES], headers.get("content-encoding", "")
+            )
             return {
                 "url": url,
                 "status": resp.status,
                 "headers": headers,
                 "body": raw,
+                "body_truncated": truncated,
                 "error": None,
             }
     except urllib.error.HTTPError as exc:
         headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
         raw = b""
+        truncated = False
         try:
-            raw = decompress_body(exc.read(), headers.get("content-encoding", ""))
+            chunk = exc.read(MAX_BODY_BYTES + 1)
+            truncated = len(chunk) > MAX_BODY_BYTES
+            raw = decompress_body(
+                chunk[:MAX_BODY_BYTES], headers.get("content-encoding", "")
+            )
         except Exception:
             pass
         return {
@@ -324,6 +400,7 @@ def fetch_single_hop(
             "status": exc.code,
             "headers": headers,
             "body": raw,
+            "body_truncated": truncated,
             "error": None if 300 <= exc.code < 400 else f"HTTP {exc.code}: {exc.reason}",
         }
     except Exception as exc:
@@ -332,6 +409,7 @@ def fetch_single_hop(
             "status": None,
             "headers": {},
             "body": b"",
+            "body_truncated": False,
             "error": str(exc),
         }
 
@@ -587,8 +665,10 @@ def inspect_site_files(
             body = sm_resp["body"]
             if sm_url.lower().endswith(".gz"):
                 try:
-                    body = gzip.decompress(body)
-                except OSError:
+                    body = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(
+                        body, MAX_BODY_BYTES
+                    )
+                except zlib.error:
                     pass
             try:
                 root = ET.fromstring(body)
